@@ -2,6 +2,11 @@ name: KOC scheduled collection
 on:
   workflow_dispatch:
     inputs:
+      probe_detail:
+        description: Check supported Xiaohongshu note URLs without state writes
+        required: false
+        default: false
+        type: boolean
       retry_brand_images:
         description: Retry previously unavailable brand images
         required: false
@@ -53,7 +58,89 @@ jobs:
       - name: Retry brand image inspection when requested
         if: github.event_name == 'workflow_dispatch' && inputs.retry_brand_images
         run: uv run --frozen --no-dev koc identify-brands --retry-images
+      - name: Verify Xiaohongshu note details read-only
+        if: github.event_name == 'workflow_dispatch' && inputs.probe_detail
+        run: |
+          .venv/bin/python - <<'PYPROBE'
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from urllib.parse import urlsplit, urlunsplit, urljoin
+          from koc_insight.state import GitHubStore, key_bytes, restore
+          from koc_insight.repository import Repository
+          from koc_insight.runtime import IsolatedCollector
+          from koc_insight.domain import SourceError
+          from koc_insight.urls import note_id
+          import json
+          import httpx
+          hosts = {'www.xiaohongshu.com','xiaohongshu.com'}
+          with TemporaryDirectory() as directory:
+              root = Path(directory)
+              raw, _ = GitHubStore().get('state.enc')
+              restore(raw, root, key_bytes())
+              repo = Repository(root / 'state.sqlite3')
+              sources = json.loads(repo.meta('vishin_2026_11_citou_sources'))
+              ids = {row['note_id'] for row in sources['resolution']}
+              rows = repo.rows('SELECT note_id,url FROM notes ORDER BY first_submitted,note_id')
+              samples = {}
+              for row in rows:
+                  if row['note_id'] in ids:
+                      samples.setdefault(urlsplit(row['url']).path.split('/')[1], row)
+              failures = 0
+              succeeded = 0
+              with httpx.Client(timeout=12, follow_redirects=False) as http, IsolatedCollector() as collector:
+                  for original_route, sample in samples.items():
+                      nid = sample['note_id']
+                      parts = urlsplit(sample['url'])
+                      options = dict.fromkeys((sample['url'], *(
+                          urlunsplit(('https', host, '/' + route + '/' + nid, parts.query, ''))
+                          for host in ('www.xiaohongshu.com','xiaohongshu.com')
+                          for route in ('discovery/item','explore')
+                      )))
+                      for candidate in options:
+                          target = candidate
+                          for hop in range(4):
+                              current = urlsplit(target)
+                              if current.scheme != 'https' or current.netloc not in hosts:
+                                  print('Destination outside Xiaohongshu hosts; stopped at redirect.')
+                                  break
+                              try:
+                                  if note_id(target) != nid:
+                                      print('Destination is not a detail page for this note.')
+                                      break
+                              except SourceError:
+                                  print('Destination is not a supported note detail route.')
+                                  break
+                              try:
+                                  with http.stream('GET', target) as response:
+                                      status = response.status_code
+                                      location = response.headers.get('location')
+                              except httpx.RequestError as error:
+                                  print('Xiaohongshu HTTPS error:', type(error).__name__)
+                                  break
+                              print('Xiaohongshu sample:', original_route, current.hostname, current.path.split('/')[1], status)
+                              if status in (301,302,303,307,308) and location:
+                                  target = urljoin(target, location)
+                                  continue
+                              if status == 200:
+                                  try:
+                                      detail = collector.collect(target)
+                                      assert detail.note_id == nid
+                                      assert detail.published_at and collector.last_captured_at
+                                      succeeded += 1
+                                      print('Xiaohongshu detail succeeded with both timestamps.')
+                                  except SourceError as error:
+                                      failures += 1
+                                      print('Xiaohongshu detail failed:', error.code)
+                                      if error.block:
+                                          raise SystemExit(1) from None
+                              if status in (401,403,429):
+                                  raise SystemExit(1)
+                              break
+              print('Verified Xiaohongshu sample details:', succeeded, 'collector errors:', failures)
+              raise SystemExit(0 if succeeded else 1)
+          PYPROBE
       - name: Execute due jobs and persist encrypted state
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.probe_detail }}
         run: |
           python - <<'PY'
           import json,re,subprocess,sys
