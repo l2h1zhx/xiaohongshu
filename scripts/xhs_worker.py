@@ -18,10 +18,18 @@ async def main():
     from fastapi import FastAPI
     from source import XHS
     from source.module import generate_auth_token
+    from curl_cffi.requests import AsyncSession
     from curl_cffi.requests.exceptions import RequestException
     from koc_insight.collector import UPSTREAM_SHA, parse_upstream
     from koc_insight.domain import SourceError
-    from koc_insight.urls import note_id, validate_url, public_dns
+    from koc_insight.urls import (
+        HOSTS,
+        REDNOTE_HOST,
+        note_id,
+        public_dns,
+        validate_detail_redirect,
+        validate_url,
+    )
 
     sha = subprocess.run(
         ["git", "-C", str(upstream), "rev-parse", "HEAD"],
@@ -56,12 +64,21 @@ async def main():
     original_get = session.get
 
     async def get(url, *values, **kwargs):
+        url = validate_url(str(url))
+        expected_id = note_id(url)
         for _ in range(6):
-            url = validate_url(str(url))
-            public_dns(urlsplit(url).hostname)
+            host = urlsplit(url).hostname
+            public_dns(host, HOSTS | {REDNOTE_HOST})
             kwargs.update(verify=bundle, allow_redirects=False)
             try:
-                response = await original_get(url, *values, **kwargs)
+                if host == REDNOTE_HOST:
+                    # The official redirect gets an independent, credential-free GET.
+                    async with AsyncSession(verify=bundle) as redirected:
+                        response = await redirected.get(
+                            url, allow_redirects=False, timeout=20
+                        )
+                else:
+                    response = await original_get(url, *values, **kwargs)
             except RequestException as e:
                 code = getattr(e, "code", None)
                 raise SourceError(
@@ -77,7 +94,7 @@ async def main():
                 target = response.headers.get("location")
                 if not target:
                     raise SourceError("INVALID_REDIRECT")
-                url = urljoin(url, target)
+                url = validate_detail_redirect(urljoin(url, target), expected_id)
                 continue
             if len(response.content) > 2 * 1024 * 1024:
                 raise SourceError("SOURCE_RESPONSE_TOO_LARGE")

@@ -2,6 +2,11 @@ name: KOC scheduled collection
 on:
   workflow_dispatch:
     inputs:
+      probe_detail:
+        description: Read one submitted detail without writing state
+        required: false
+        default: false
+        type: boolean
       retry_brand_images:
         description: Retry previously unavailable brand images
         required: false
@@ -53,7 +58,44 @@ jobs:
       - name: Retry brand image inspection when requested
         if: github.event_name == 'workflow_dispatch' && inputs.retry_brand_images
         run: uv run --frozen --no-dev koc identify-brands --retry-images
+      - name: Verify one submitted detail read-only
+        if: github.event_name == 'workflow_dispatch' && inputs.probe_detail
+        run: |
+          .venv/bin/python - <<'PYPROBE'
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from koc_insight.state import GitHubStore, key_bytes, restore
+          from koc_insight.repository import Repository
+          from koc_insight.runtime import IsolatedCollector
+          from koc_insight.domain import SourceError
+          import json
+          import httpx
+          with TemporaryDirectory() as directory:
+              root = Path(directory)
+              raw, _ = GitHubStore().get('state.enc')
+              restore(raw, root, key_bytes())
+              repo = Repository(root / 'state.sqlite3')
+              sources = json.loads(repo.meta('vishin_2026_11_citou_sources'))
+              ids = {row['note_id'] for row in sources['resolution']}
+              rows = repo.rows('SELECT note_id,url FROM notes ORDER BY first_submitted,note_id')
+              selected = next(row for row in rows if row['note_id'] in ids)
+              try:
+                  with IsolatedCollector() as collector:
+                      detail = collector.collect(selected['url'])
+                      assert detail.note_id == selected['note_id']
+                      assert detail.published_at and collector.last_captured_at
+                      print('Read-only detail probe succeeded with publish and capture timestamps.')
+              except SourceError as error:
+                  print('Detail probe failed:', error.code)
+                  try:
+                      with httpx.stream('GET', 'https://www.rednote.com/', timeout=15) as response:
+                          print('RedNote HTTPS status:', response.status_code)
+                  except httpx.RequestError as network_error:
+                      print('RedNote HTTPS error:', type(network_error).__name__)
+                  raise SystemExit(1) from None
+          PYPROBE
       - name: Execute due jobs and persist encrypted state
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.probe_detail }}
         run: |
           python - <<'PY'
           import json,re,subprocess,sys

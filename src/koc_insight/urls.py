@@ -12,6 +12,7 @@ from .domain import SourceError
 
 HOSTS = {"xhslink.com", "xhslink.cn", "www.xiaohongshu.com", "xiaohongshu.com"}
 SHORT_HOSTS = {"xhslink.com", "xhslink.cn"}
+REDNOTE_HOST = "www.rednote.com"
 NOTE = re.compile(r"^/(?:explore|discovery/item)/([0-9a-f]{24})/?$")
 
 
@@ -48,6 +49,24 @@ def note_id(url: str) -> str | None:
     parts = urlsplit(validate_url(url))
     match = NOTE.fullmatch(parts.path)
     return match.group(1) if parts.hostname not in SHORT_HOSTS and match else None
+
+
+def validate_detail_redirect(url: str, expected_note_id: str) -> str:
+    """Accept a detail redirect only when it still points to the requested note."""
+    rednote_prefix = f"https://{REDNOTE_HOST}/"
+    xiaohongshu_prefix = "https://www.xiaohongshu.com/"
+    official_redirect = url.startswith(rednote_prefix)
+    candidate = (
+        url.replace(rednote_prefix, xiaohongshu_prefix, 1) if official_redirect else url
+    )
+    checked = validate_url(candidate)
+    if not expected_note_id or note_id(checked) != expected_note_id:
+        raise SourceError("INVALID_REDIRECT")
+    return (
+        checked.replace(xiaohongshu_prefix, rednote_prefix, 1)
+        if official_redirect
+        else checked
+    )
 
 
 def extract_urls(text: str) -> list[str]:
