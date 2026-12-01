@@ -79,22 +79,38 @@ jobs:
               ids = {row['note_id'] for row in sources['resolution']}
               rows = repo.rows('SELECT note_id,url FROM notes ORDER BY first_submitted,note_id')
               selected = next(row for row in rows if row['note_id'] in ids)
-              from urllib.parse import urlsplit, urljoin
-              from koc_insight.urls import HOSTS, REDNOTE_HOST, NOTE
+              from urllib.parse import urlsplit, urljoin, parse_qs
+              from koc_insight.urls import validate_detail_redirect
               with httpx.Client(timeout=15, follow_redirects=False) as http:
                   target = selected['url']
+                  verified = False
                   for hop in range(6):
                       parts = urlsplit(target)
-                      trusted = parts.scheme == 'https' and parts.netloc in HOSTS | {REDNOTE_HOST}
-                      if not trusted:
-                          print('Detail redirect left supported HTTPS hosts.')
-                          break
                       with http.stream('GET', target) as response:
-                          print('Detail hop:', parts.hostname, 'note-path' if NOTE.fullmatch(parts.path) else 'other-path', response.status_code)
+                          status = response.status_code
                           location = response.headers.get('location')
-                          if not location or response.status_code not in (301,302,303,307,308):
-                              break
-                          target = urljoin(target, location)
+                          print('HTTP detail hop:', hop, parts.hostname, status)
+                      if status == 200:
+                          verified = True
+                          break
+                      if status not in (301, 302, 303, 307, 308) or not location:
+                          break
+                      dest = urlsplit(urljoin(target, location))
+                      path_prefix = dest.path.rsplit('/', 1)[0]
+                      known_route = path_prefix if path_prefix in ('/explore','/discovery/item') else (
+                          'login/error/challenge path' if any(word in dest.path.lower() for word in ('login','error','captcha','verify','challenge')) else 'other path'
+                      )
+                      query = parse_qs(dest.query)
+                      print('Redirect destination:', dest.hostname, 'port', dest.port, 'route', known_route,
+                            'same note', dest.path.rstrip('/').split('/')[-1] == selected['note_id'],
+                            'xsec_token present', bool(query.get('xsec_token')))
+                      try:
+                          target = validate_detail_redirect(urljoin(target, location), selected['note_id'])
+                      except SourceError as error:
+                          print('Stopped before unsupported redirect:', error.code)
+                          break
+              if not verified:
+                  raise SystemExit(1)
               try:
                   with IsolatedCollector() as collector:
                       detail = collector.collect(selected['url'])
@@ -103,11 +119,6 @@ jobs:
                       print('Read-only detail probe succeeded with publish and capture timestamps.')
               except SourceError as error:
                   print('Detail probe failed:', error.code)
-                  try:
-                      with httpx.stream('GET', 'https://www.rednote.com/', timeout=15) as response:
-                          print('RedNote HTTPS status:', response.status_code)
-                  except httpx.RequestError as network_error:
-                      print('RedNote HTTPS error:', type(network_error).__name__)
                   raise SystemExit(1) from None
           PYPROBE
       - name: Execute due jobs and persist encrypted state
