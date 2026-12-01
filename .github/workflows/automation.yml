@@ -79,6 +79,22 @@ jobs:
               ids = {row['note_id'] for row in sources['resolution']}
               rows = repo.rows('SELECT note_id,url FROM notes ORDER BY first_submitted,note_id')
               selected = next(row for row in rows if row['note_id'] in ids)
+              from urllib.parse import urlsplit, urljoin
+              from koc_insight.urls import HOSTS, REDNOTE_HOST, NOTE
+              with httpx.Client(timeout=15, follow_redirects=False) as http:
+                  target = selected['url']
+                  for hop in range(6):
+                      parts = urlsplit(target)
+                      trusted = parts.scheme == 'https' and parts.netloc in HOSTS | {REDNOTE_HOST}
+                      if not trusted:
+                          print('Detail redirect left supported HTTPS hosts.')
+                          break
+                      with http.stream('GET', target) as response:
+                          print('Detail hop:', parts.hostname, 'note-path' if NOTE.fullmatch(parts.path) else 'other-path', response.status_code)
+                          location = response.headers.get('location')
+                          if not location or response.status_code not in (301,302,303,307,308):
+                              break
+                          target = urljoin(target, location)
               try:
                   with IsolatedCollector() as collector:
                       detail = collector.collect(selected['url'])
